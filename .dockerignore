@@ -1,0 +1,14 @@
+node_modules
+tailwind.config.js
+package.json
+package-lock.json
+.venv
+.idea
+.env
+.env.*
+!.env.example
+.git
+__pycache__
+*.py[cod]
+.pytest_cache
+uploads

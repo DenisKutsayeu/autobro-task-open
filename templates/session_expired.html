@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+
+{% block title %}Требуется переавторизация{% endblock %}
+
+{% block body_class %}min-h-screen bg-[radial-gradient(circle_at_top,_#ecfeff_0%,_#f8fafc_45%,_#e2e8f0_100%)] text-slate-900{% endblock %}
+
+{% block content %}
+    <main class="mx-auto flex min-h-screen max-w-2xl items-center px-6 py-12">
+        <section class="w-full rounded-3xl border border-slate-200 bg-white/90 p-8 shadow-xl backdrop-blur">
+            <span class="inline-flex rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold uppercase tracking-[0.18em] text-amber-800">
+                Сессия истекла
+            </span>
+            <h1 class="mt-4 text-3xl font-semibold leading-tight">
+                Требуется повторно открыть приложение в Битрикс24
+            </h1>
+            <p class="mt-4 text-sm leading-6 text-slate-600 sm:text-base">
+                Текущая авторизация завершилась или приложение открыто не из того портала.
+                Вернитесь в Битрикс24 и заново откройте приложение из нужного портала.
+            </p>
+        </section>
+    </main>
+{% endblock %}

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Bitrix24 app template{% endblock %}</title>
+    <link rel="stylesheet" href="/static/css/output.css">
+    {% block head_scripts %}{% endblock %}
+</head>
+<body class="{% block body_class %}min-h-screen bg-slate-100 text-slate-900{% endblock %}">
+    {% block content %}{% endblock %}
+
+    <script>
+        window.__mobileBridgeConfig = {
+            serverMobileSid: {{ request.session.get('mobile_sid', '') | tojson }},
+            csrfToken: {{ request.session.get('csrf_token', '') | tojson }},
+            queryParam: "mobile_sid",
+            headerName: "X-Mobile-Session",
+            cookieName: "oa_mobile_sid",
+            csrfHeaderName: "X-CSRF-Token",
+            csrfFieldName: "_csrf"
+        };
+    </script>
+    <script src="/static/js/mobile-bridge.js"></script>
+    {% block scripts %}{% endblock %}
+</body>
+</html>
