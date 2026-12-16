@@ -2,16 +2,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from aiohttp import ClientError
 from loguru import logger
+from pydantic import HttpUrl, TypeAdapter, ValidationError
 
 from b24.client import Bitrix24Client, Bitrix24Error
+from config import Config
 from crud.credential import CredentialCRUD
 from crud.portal import portal_crud
 from db.models import Portal
 from helpers.db_utils import short_session
 from helpers.sync_users import InstallUsers
+from schemas.bizproc import MAX_BIZPROC_ID
 from schemas.credential import CredentialCreate
 from schemas.portal import PortalCreate
+from services.bitrix.worker_placement import (
+    WorkerPlacementError,
+    ensure_worker_placement,
+)
+
+
+_HTTP_URL = TypeAdapter(HttpUrl)
+
+
+class _InstallationError(Exception):
+    """Действие для администратора при ошибке установки."""
+
+
+def _parse_url(value: str) -> HttpUrl | None:
+    try:
+        return _HTTP_URL.validate_python(value, strict=True)
+    except ValidationError:
+        return None
 
 
 @dataclass(slots=True)
@@ -38,61 +60,94 @@ class InstallationService:
 
     async def install(self, payload: InstallPayload) -> InstallResult:
         """Выполняет полный сценарий установки приложения."""
-        validation_error = self._validate_payload(payload)
-        if validation_error:
-            return InstallResult(success=False, error_message=validation_error)
-
         try:
+            self._require_payload(payload)
+            portal_domain, worker_base_url = self._configured_urls()
             portal = await self._get_portal_by_member_id(payload.member_id)
             if portal is None:
-                validation_portal = Portal(
+                portal = Portal(
                     member_id=payload.member_id,
                     domain=payload.domain,
                 )
-                credential = await self._build_credential(
-                    payload,
-                    validation_portal,
+            if portal.domain != portal_domain:
+                raise _InstallationError(
+                    "Запустите установку на портале, указанном "
+                    "в BIZPROC_PORTAL_DOMAIN."
                 )
-                portal = await self._create_portal(
-                    payload.member_id,
-                    payload.domain,
-                )
-            else:
-                credential = await self._build_credential(payload, portal)
-
-            await self._save_credential(credential, portal.id)
-
-            users_synced = await self._sync_users(credential, portal)
-
-            return InstallResult(
-                success=True,
-                users_synced=users_synced,
+            credential = CredentialCreate(
+                access_token=payload.access_token,
+                refresh_token=payload.refresh_token,
             )
-        except Bitrix24Error as exc:
-            logger.error(f"Ошибка установки Bitrix24: {exc}")
+            async with Bitrix24Client(credential, portal) as client:
+                user_id = await self._require_installer(client)
+                await ensure_worker_placement(client, worker_base_url)
+
+            # Обновление OAuth в REST не сохраняет токены до установки user_id.
+            credential.user_id = user_id
+            portal = await self._save_installation(credential, portal)
+            if not await InstallUsers(credential, portal).sync_users():
+                raise _InstallationError(
+                    "Не удалось синхронизировать пользователей. "
+                    "Повторите установку."
+                )
+
+            return InstallResult(success=True, users_synced=True)
+        except (_InstallationError, WorkerPlacementError) as exc:
+            logger.warning("Установка Битрикс24 остановлена. {}", str(exc))
+            return InstallResult(success=False, error_message=str(exc))
+        except (Bitrix24Error, ClientError, TimeoutError) as exc:
+            logger.warning(
+                "Ошибка REST при установке Битрикс24 {}", type(exc).__name__,
+            )
             return InstallResult(
-                success=False,
-                error_message="Отсутствуют данные для установки",
+                success=False, error_message=(
+                    "Проверьте доступ приложения к Битрикс24 "
+                    "и повторите установку."
+                ),
             )
         except Exception as exc:
-            logger.exception(f"Непредвиденная ошибка установки: {exc}")
+            logger.error(
+                "Не удалось завершить установку Битрикс24 {}", type(exc).__name__,
+            )
             return InstallResult(
-                success=False,
-                error_message="Отсутствуют данные для установки",
+                success=False, error_message=(
+                    "Не удалось завершить установку. Повторите её из Битрикс24."
+                ),
             )
 
     @staticmethod
-    def _validate_payload(payload: InstallPayload) -> str | None:
+    def _require_payload(payload: InstallPayload) -> None:
         """Проверяет обязательные поля install-запроса."""
-        if not payload.member_id:
-            return "Отсутствует member_id для установки"
-        if not payload.access_token:
-            return "Отсутствует access token для установки"
-        if not payload.refresh_token:
-            return "Отсутствует refresh token для установки"
-        if not payload.domain:
-            return "Отсутствует domain для установки"
-        return None
+        fields = (
+            payload.member_id, payload.access_token,
+            payload.refresh_token, payload.domain,
+        )
+        if not all(isinstance(value, str) and value.strip() for value in fields):
+            raise _InstallationError("Повторите установку из Битрикс24.")
+
+    @staticmethod
+    def _configured_urls() -> tuple[str, str]:
+        """Проверяет доверенный домен и публичный адрес приложения."""
+        domain = Config.BIZPROC_PORTAL_DOMAIN.strip()
+        portal_url = _parse_url(f"https://{domain}")
+        if portal_url is None or portal_url.host != domain.lower():
+            raise _InstallationError(
+                "Укажите домен портала в BIZPROC_PORTAL_DOMAIN."
+            )
+
+        base_url = _parse_url(Config.BIZPROC_PUBLIC_BASE_URL.strip())
+        if (
+            base_url is None or base_url.scheme != "https" or not base_url.host
+            or any(part is not None for part in (
+                base_url.username, base_url.password,
+                base_url.query, base_url.fragment,
+            ))
+        ):
+            raise _InstallationError(
+                "Укажите публичный HTTPS-адрес приложения "
+                "в BIZPROC_PUBLIC_BASE_URL."
+            )
+        return domain, str(base_url).rstrip("/")
 
     @staticmethod
     async def _get_portal_by_member_id(member_id: str) -> Portal | None:
@@ -101,38 +156,49 @@ class InstallationService:
             return await portal_crud.get_portal_by_member_id(session, member_id)
 
     @staticmethod
-    async def _create_portal(member_id: str, domain: str) -> Portal:
-        """Сохраняет новый портал после успешной проверки токена."""
-        portal_schema = PortalCreate(member_id=member_id, domain=domain)
-        async with short_session() as session:
-            portal = await portal_crud.create_portal(session, portal_schema)
-
-        if not portal:
-            raise ValueError("Не удалось получить портал для установки")
-        return portal
-
-    async def _build_credential(self, payload: InstallPayload, portal) -> CredentialCreate:
-        """Получает текущего пользователя установки и собирает credential."""
-        credential = CredentialCreate(
-            access_token=payload.access_token,
-            refresh_token=payload.refresh_token,
+    async def _require_installer(client: Bitrix24Client) -> int:
+        """Возвращает подтверждённый ID администратора установки."""
+        response = await client.call_method("user.current", {})
+        user = (
+            response.get("result")
+            if isinstance(response, dict) and "error" not in response else None
         )
+        user_id = user.get("ID") if isinstance(user, dict) else None
+        if isinstance(user_id, str) and user_id.isdecimal():
+            user_id = int(user_id)
+        if type(user_id) is not int or not 0 < user_id <= MAX_BIZPROC_ID:
+            raise _InstallationError(
+                "Не удалось подтвердить пользователя Битрикс24. "
+                "Повторите установку из Битрикс24."
+            )
 
-        async with Bitrix24Client(credential, portal) as client:
-            user_data = await client.call_method("user.current", {})
-
-        current_user_id = int(user_data.get("result", {}).get("ID"))
-        credential.user_id = current_user_id
-        return credential
+        response = await client.call_method("user.admin", {})
+        if (
+            not isinstance(response, dict)
+            or "error" in response
+            or response.get("result") is not True
+        ):
+            raise _InstallationError(
+                "Запустите установку под администратором портала Битрикс24."
+            )
+        return user_id
 
     @staticmethod
-    async def _save_credential(credential: CredentialCreate, portal_id: int) -> None:
-        """Сохраняет токены пользователя установки."""
-        async with short_session() as session:
-            await CredentialCRUD.save_credential(session, credential, portal_id)
-
-    @staticmethod
-    async def _sync_users(credential: CredentialCreate, portal) -> bool:
-        """Запускает первичную синхронизацию пользователей портала."""
-        installation_task = InstallUsers(credential, portal)
-        return await installation_task.sync_users()
+    async def _save_installation(
+        credential: CredentialCreate, portal: Portal,
+    ) -> Portal:
+        """Сохраняет портал, установщика и OAuth в одной транзакции."""
+        async with short_session() as session, session.begin():
+            if portal.id is None:
+                portal = await portal_crud.create_portal(
+                    session,
+                    PortalCreate(member_id=portal.member_id, domain=portal.domain),
+                    commit=False,
+                )
+            else:
+                session.add(portal)
+            await CredentialCRUD.save_credential(
+                session, credential, portal.id, commit=False,
+            )
+            portal.installer_user_id = credential.user_id
+        return portal

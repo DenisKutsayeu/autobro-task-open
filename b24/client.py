@@ -3,7 +3,7 @@ import backoff
 import asyncio
 import time
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from loguru import logger
 from crud.credential import CredentialCRUD
@@ -95,9 +95,8 @@ class Bitrix24Client:
             async with self._session.post(api_url, json=params_with_auth) as response:
                 response_data = await self._read_json_response(response)
 
-                if response.status == 401:
-                    member_id = self._portal.member_id if self._portal else "unknown member_id"
-                    logger.warning(f"Access token устарел для member_id: {member_id}. Обновляем.")
+                if response.status == 401 and self._credential.refresh_token:
+                    logger.warning("Обновляем просроченный токен Битрикс24")
                     refreshed_credential = await refresh_bitrix_token(self._credential)
                     if not refreshed_credential:
                         raise Bitrix24APIError(method, "token_refresh_failed", "Не удалось обновить токен")
@@ -154,46 +153,29 @@ class Bitrix24Client:
 
         raise Bitrix24APIError(method, error_code, error_description)
 
-    async def call_list_method(self, method: str, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-        """
-        Выполняет списочный метод Bitrix24 API с автоматической обработкой пагинации.
-        Возвращает полный список элементов.
-
-        """
-        if params is None:
-            params = {}
-
+    async def call_list_method(
+        self, method: str, params: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Получает все страницы списочного метода или пробрасывает ошибку."""
         all_results = []
         start = 0
-
         while True:
-            # Копируем параметры, чтобы не мутировать оригинал
-            request_params = params.copy()
-            request_params["start"] = start
+            response = await self.call_method(
+                method, {**(params or {}), "start": start},
+            )
+            if isinstance(response, dict):
+                if "error" in response:
+                    raise Bitrix24Error("Битрикс24 отклонил списочный запрос")
+                batch = response.get("result")
+            else:
+                batch = response
 
-            try:
-                response_data = await self.call_method(method, request_params)
-                if isinstance(response_data, list):
-                    batch = response_data
-                else:
-                    batch = response_data.get('result', [])
-                if not batch:
-                    break
-
-                all_results.extend(batch)
-
-                # Определяем, есть ли следующая страница
-                # Bitrix24 не всегда возвращает 'next', но лимит — 50 элементов на страницу
-                if len(batch) < 50:
-                    break
-
-                start += 50
-
-            except (Bitrix24Error, aiohttp.ClientError) as e:
-                logger.error(f"Ошибка при получении данных методом {method}: {e}")
-                break
-
-        return all_results
+            if not isinstance(batch, list):
+                raise Bitrix24Error("Некорректный ответ списочного метода")
+            all_results.extend(batch)
+            if len(batch) < 50:
+                return all_results
+            start += 50
 
 
 class _PortalRateLimiter:

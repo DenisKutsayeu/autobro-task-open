@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler as default_http_exception_handler
 import uvicorn
@@ -12,7 +14,14 @@ from helpers.mobile_session import (
     MOBILE_SESSION_COOKIE,
     MOBILE_SESSION_MAX_AGE_SECONDS,
 )
+from helpers.webhook_logging import WebhookAccessLogFilter
 
+from routers.bizproc import (
+    BIZPROC_WEBHOOK_PATH,
+    BizprocWebhookPathMiddleware,
+    bizproc_router,
+)
+from routers.bizproc_worker import bizproc_worker_router
 from routers.installation import installation_router
 from routers.main import main_router
 
@@ -29,9 +38,15 @@ app.add_middleware(
     https_only=True,
 )
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(BizprocWebhookPathMiddleware)
 
 app.include_router(installation_router)
 app.include_router(main_router)
+app.include_router(bizproc_router)
+app.include_router(bizproc_worker_router)
+logging.getLogger("uvicorn.access").addFilter(
+    WebhookAccessLogFilter(BIZPROC_WEBHOOK_PATH),
+)
 
 
 def _is_html_navigation_request(request: Request) -> bool:
