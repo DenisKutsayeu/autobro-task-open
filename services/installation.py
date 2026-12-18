@@ -36,6 +36,30 @@ def _parse_url(value: str) -> HttpUrl | None:
         return None
 
 
+def configured_worker_urls() -> tuple[str, str]:
+    """Проверяет доверенный домен и публичный адрес приложения."""
+    domain = Config.BIZPROC_PORTAL_DOMAIN.strip()
+    portal_url = _parse_url(f"https://{domain}")
+    if portal_url is None or portal_url.host != domain.lower():
+        raise WorkerPlacementError(
+            "Укажите домен портала в BIZPROC_PORTAL_DOMAIN."
+        )
+
+    base_url = _parse_url(Config.BIZPROC_PUBLIC_BASE_URL.strip())
+    if (
+        base_url is None or base_url.scheme != "https" or not base_url.host
+        or any(part is not None for part in (
+            base_url.username, base_url.password,
+            base_url.query, base_url.fragment,
+        ))
+    ):
+        raise WorkerPlacementError(
+            "Укажите публичный HTTPS-адрес приложения "
+            "в BIZPROC_PUBLIC_BASE_URL."
+        )
+    return domain, str(base_url).rstrip("/")
+
+
 @dataclass(slots=True)
 class InstallPayload:
     """Данные входящего запроса установки Bitrix24."""
@@ -125,29 +149,7 @@ class InstallationService:
         if not all(isinstance(value, str) and value.strip() for value in fields):
             raise _InstallationError("Повторите установку из Битрикс24.")
 
-    @staticmethod
-    def _configured_urls() -> tuple[str, str]:
-        """Проверяет доверенный домен и публичный адрес приложения."""
-        domain = Config.BIZPROC_PORTAL_DOMAIN.strip()
-        portal_url = _parse_url(f"https://{domain}")
-        if portal_url is None or portal_url.host != domain.lower():
-            raise _InstallationError(
-                "Укажите домен портала в BIZPROC_PORTAL_DOMAIN."
-            )
-
-        base_url = _parse_url(Config.BIZPROC_PUBLIC_BASE_URL.strip())
-        if (
-            base_url is None or base_url.scheme != "https" or not base_url.host
-            or any(part is not None for part in (
-                base_url.username, base_url.password,
-                base_url.query, base_url.fragment,
-            ))
-        ):
-            raise _InstallationError(
-                "Укажите публичный HTTPS-адрес приложения "
-                "в BIZPROC_PUBLIC_BASE_URL."
-            )
-        return domain, str(base_url).rstrip("/")
+    _configured_urls = staticmethod(configured_worker_urls)
 
     @staticmethod
     async def _get_portal_by_member_id(member_id: str) -> Portal | None:
